@@ -11,26 +11,6 @@
 | Redis | кеш результатів пошуку/фільтрів, лічильники | `RedisAdapter` |
 | Apache Kafka | події `game.events` для синхронізації сховищ | `KafkaEventPublisherAdapter`, `KafkaSyncConsumer` |
 
-## Структура
-
-```
-src/
-├── domain/            сутності, об'єкти-значення, доменні сервіси (QueryNormalizer, EngagementCalculator)
-├── ports/             вхідні/вихідні порти та DTO
-├── services/          use-case-и: команди, запити, синхронізація, map-reduce
-├── adapters/
-│   ├── driving/       GameAPIController, веб-UI (FastAPI + Jinja2), споживач Kafka, завантажувач датасету,
-│   │                  фонове читання (BackgroundReader)
-│   └── driven/        MongoDB (+ ORM-модель GameDocument), шарди MongoDB, Elasticsearch, Neo4j, Redis, Kafka
-├── entrypoints/       web, sync_worker, load_dataset, load_reader, init_storage, migrate
-├── bootstrap.py       створення адаптерів і сервісів (composition root)
-└── config.py          налаштування зі змінних оточення
-infra/mongo/           ініціалізація replica set'ів і шардування
-infra/migrations/      нумеровані міграції структури документа
-tests/                 модульні тести (mongomock + фейкові адаптери) та інтеграційні (test_integration.py)
-docs/diagrams/         Python-код для чорно-білих схем звіту
-```
-
 ## Запуск
 
 ```bash
@@ -80,11 +60,4 @@ pip install -r requirements-dev.txt
 pytest                       # модульні тести, бази не потрібні
 pytest -m integration        # інтеграційні: запис через ключ шардування, позитивний і негативний пошук
                              # (спочатку docker compose up -d)
-```
-
-## Схеми для звіту
-
-```bash
-pip install -r docs/diagrams/requirements.txt   # потрібен також встановлений Graphviz (dot)
-python docs/diagrams/make_all.py                # PNG з'являться в docs/diagrams/out/
 ```
