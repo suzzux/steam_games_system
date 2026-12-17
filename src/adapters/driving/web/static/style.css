@@ -28,3 +28,23 @@ dl.card dd { margin: 0; }
 .form-grid { display: grid; grid-template-columns: 220px 1fr; gap: 8px 12px; max-width: 900px; }
 .bar { background: #000; height: 10px; }
 .error { border: 2px solid #000; padding: 12px; }
+.snippet { font-size: 12px; color: #333; margin-top: 3px; }
+mark { background: #d9d9d9; color: #000; font-weight: bold; }   /* підсвічені слова, у чорно-білому стилі */
+.controls { display: grid; grid-template-columns: 260px 320px 120px; gap: 8px 12px; align-items: center; max-width: 760px; }
+.columns { display: flex; gap: 24px; flex-wrap: wrap; }
+.columns > div { flex: 1; min-width: 360px; }
+.logbox { border: 1px solid #000; height: 480px; overflow-y: auto; font-family: Consolas, monospace; font-size: 12px; padding: 6px; white-space: pre-wrap; }
+.logbox .ERROR, .logbox .CRITICAL { font-weight: bold; }
+.logbox .WARNING { font-style: italic; }
+.badge { display: inline-block; padding: 1px 6px; border: 1px solid #000; font-size: 11px; font-weight: bold; text-transform: uppercase; }
+.badge.online { background: #fff; color: #000; }
+.badge.offline { background: #000; color: #fff; }
+.badge.overflow { background: #000; color: #fff; border: 2px double #fff; outline: 2px solid #000; }
+.alert-banner { border: 3px solid #000; background: #f2f2f2; padding: 12px 16px; margin: 12px 24px 0; max-width: 1152px; }
+.alert-banner.inline { margin: 10px 0 16px; max-width: none; }
+.alert-banner h3 { margin: 0 0 6px; font-size: 15px; }
+.alert-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.notice-box { border: 2px dashed #000; background: #fafafa; padding: 8px 12px; margin: 10px 0; }
+.queue-bar-wrap { border: 1px solid #000; height: 10px; width: 140px; background: #fff; display: inline-block; vertical-align: middle; margin-right: 6px; }
+.queue-bar-fill { background: #000; height: 100%; }
+.small-btn { padding: 3px 8px; font-size: 12px; }

@@ -1,11 +1,101 @@
 {% extends "base.html" %}
 {% block content %}
 <h1>Моніторинг</h1>
-<p class="muted">Атомарні лічильники Redis (INCR). Сторінка оновлюється кожні 5 секунд.</p>
+<p class="muted">Дані оновлюються щосекунди запитом до /api/monitoring (лічильники Redis, кількість документів у MongoDB і стан черг шардів).</p>
+
+<h2>Керування швидкістю та чергою</h2>
+<div class="controls">
+  <label for="loader_rate">Завантаження датасету (data-loader), записів/с; 0 - пауза</label>
+  <input type="range" id="loader_rate" min="0" max="5000" step="10" value="{{ data.config.loader_rate if data.config.loader_rate is not none else 500 }}">
+  <b id="loader_rate_value">{{ data.config.loader_rate if data.config.loader_rate is not none else 500 }}</b>
+  <label for="reader_rate">Фонове читання (load-reader), запитів/с; 0 - вимкнено</label>
+  <input type="range" id="reader_rate" min="0" max="1000" step="10" value="{{ data.config.reader_rate or 0 }}">
+  <b id="reader_rate_value">{{ data.config.reader_rate or 0 }}</b>
+  <label for="queue_max_size">Ліміт черги недоступного шарду, док.</label>
+  <input type="range" id="queue_max_size" min="100" max="50000" step="100" value="{{ data.config.queue_max_size if data.config.queue_max_size is not none else 5000 }}">
+  <b id="queue_max_size_value">{{ data.config.queue_max_size if data.config.queue_max_size is not none else 5000 }}</b>
+</div>
+
+<h2>Швидкість зараз</h2>
 <table>
-  <tr><th>Лічильник</th><th class="num">Значення</th></tr>
-  {% for key, value in data.counters.items() %}<tr><td>{{ key }}</td><td class="num">{{ value }}</td></tr>
-  {% else %}<tr><td colspan="2" class="muted">Лічильників ще немає</td></tr>{% endfor %}
+  <tr><th>Показник</th><th class="num">Значення</th></tr>
+  <tr><td>Документів у MongoDB (по кластеру)</td><td class="num" id="db_docs">{{ data.documents_in_db if data.documents_in_db is not none else '-' }}</td></tr>
+  <tr><td>Запис: приріст документів у MongoDB за секунду</td><td class="num" id="db_rate">-</td></tr>
+  <tr><td>Запис: збережено завантажувачем за секунду (stats:generator:saved)</td><td class="num" id="saved_rate">-</td></tr>
+  <tr><td>Черга недоступних шардів: документів у черзі зараз (<a href="/shards">детально на «Шарди»</a>)</td><td class="num" id="queued_total">{{ data.queued_total }}</td></tr>
+  <tr><td>Черга недоступних шардів: додано за секунду (stats:queue:enqueued)</td><td class="num" id="queue_rate">-</td></tr>
+  <tr><td>Фонове читання: запитів за останню секунду (stats:reader:total)</td><td class="num" id="read_rate">-</td></tr>
 </table>
-<script>setTimeout(() => location.reload(), 5000);</script>
+
+<div class="columns">
+  <div>
+    <h2>Лічильники Redis</h2>
+    <table id="counters">
+      <tr><th>Лічильник</th><th class="num">Значення</th></tr>
+      {% for key, value in data.counters.items() %}<tr><td>{{ key }}</td><td class="num">{{ value }}</td></tr>
+      {% else %}<tr><td colspan="2" class="muted">Лічильників ще немає</td></tr>{% endfor %}
+    </table>
+  </div>
+  <div>
+    <h2>Останні пошукові запити користувачів</h2>
+    <table id="recent">
+      <tr><th>Час</th><th>Запит</th><th>Статус</th><th>Джерело</th></tr>
+      {% for s in data.recent_searches %}<tr><td>{{ s.time }}</td><td>{{ s.query }}</td><td>{{ s.status }}</td><td>{{ s.source }}</td></tr>
+      {% else %}<tr><td colspan="4" class="muted">Запитів ще немає</td></tr>{% endfor %}
+    </table>
+  </div>
+</div>
+
+<script>
+// повзунки: значення записується в Redis через POST /api/config
+for (const name of ['loader_rate', 'reader_rate', 'queue_max_size']) {
+  const slider = document.getElementById(name), label = document.getElementById(name + '_value');
+  let saved = slider.value;
+  slider.addEventListener('input', () => label.textContent = slider.value);
+  slider.addEventListener('change', async () => {
+    const r = await fetch('/api/config', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({[name]: Number(slider.value)})});
+    if (!r.ok) {
+      slider.value = label.textContent = saved;       // наприклад, Redis недоступний - повертаємо попереднє значення
+      alert((await r.json()).detail);
+    } else {
+      saved = slider.value;
+    }
+  });
+}
+
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+let previous = null;
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/monitoring');
+    if (!r.ok) return;
+    const data = await r.json(), now = Date.now(), c = data.counters;
+    document.getElementById('db_docs').textContent = data.documents_in_db ?? '-';
+    document.getElementById('queued_total').textContent = data.queued_total ?? 0;
+    if (previous) {
+      const sec = (now - previous.time) / 1000;
+      const rate = (a, b) => (a == null || b == null) ? '-' : Math.max(0, Math.round((a - b) / sec));
+      document.getElementById('db_rate').textContent = rate(data.documents_in_db, previous.docs);
+      document.getElementById('saved_rate').textContent = rate(c['stats:generator:saved'] || 0, previous.saved);
+      document.getElementById('queue_rate').textContent = rate(c['stats:queue:enqueued'] || 0, previous.enqueued);
+      document.getElementById('read_rate').textContent = rate(c['stats:reader:total'] || 0, previous.reads);
+    }
+    previous = {time: now, docs: data.documents_in_db, saved: c['stats:generator:saved'] || 0,
+                enqueued: c['stats:queue:enqueued'] || 0, reads: c['stats:reader:total'] || 0};
+    document.getElementById('counters').innerHTML = '<tr><th>Лічильник</th><th class="num">Значення</th></tr>' +
+      (Object.entries(c).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${v}</td></tr>`).join('') ||
+       '<tr><td colspan="2" class="muted">Лічильників ще немає</td></tr>');
+    document.getElementById('recent').innerHTML = '<tr><th>Час</th><th>Запит</th><th>Статус</th><th>Джерело</th></tr>' +
+      (data.recent_searches.map(s => `<tr><td>${esc(s.time)}</td><td>${esc(s.query)}</td><td>${esc(s.status)}</td><td>${esc(s.source)}</td></tr>`).join('') ||
+       '<tr><td colspan="4" class="muted">Запитів ще немає</td></tr>');
+  } catch (_) {
+  } finally {
+    setTimeout(refresh, 1000);
+  }
+}
+refresh();
+</script>
 {% endblock %}

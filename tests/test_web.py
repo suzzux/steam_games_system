@@ -32,7 +32,7 @@ def test_create_via_form(system):
     r = client.post("/games/new", data={"name": "Form Game", "price": "3", "min_age": "0",
                                         "genres": "Indie, Puzzle", "platforms": "PC"}, follow_redirects=False)
     assert r.status_code == 303
-    game_id = int(r.headers["location"].rsplit("/", 1)[1])
+    game_id = int(r.headers["location"].split("?")[0].rsplit("/", 1)[1])   # /games/{id}?fresh=1
     assert system["repo"].find_by_id(game_id).genres[1].name == "Puzzle"
 
 

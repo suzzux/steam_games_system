@@ -1,5 +1,5 @@
 {% extends "base.html" %}
 {% block content %}
-<div class="error"><b>Помилка.</b> {{ message }}</div>
-<p><a href="/games">Повернутися до каталогу</a></p>
+<div class="error"><b>{{ title_label or 'Помилка.' }}</b> {{ message }}</div>
+<p><a href="/games">Повернутися до каталогу</a> | <a href="/shards">Стан шардів та черг</a></p>
 {% endblock %}

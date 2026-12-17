@@ -32,6 +32,20 @@ FOREACH (x IN row.engines    | MERGE (n:Engine {name: x})   MERGE (g)-[:USES_ENG
 
 DELETE_GAMES = "UNWIND $ids AS id MATCH (g:Game {game_id: id}) DETACH DELETE g"
 
+# Ігри студії X (як розробника, видавця або обох) на рушії Y
+STUDIO_ROLE_RELS = {
+    "any": "DEVELOPED_BY|PUBLISHED_BY",
+    "developer": "DEVELOPED_BY",
+    "publisher": "PUBLISHED_BY",
+}
+
+FIND_BY_STUDIO_AND_ENGINE = """
+MATCH (s:Studio {name: $studio})<-[:DEVELOPED_BY|PUBLISHED_BY]-(g:Game)-[:USES_ENGINE]->(e:Engine {name: $engine})
+RETURN DISTINCT g.game_id AS game_id, g.name AS name
+ORDER BY name
+LIMIT $limit
+"""
+
 # Ігри, які зробив дизайнер X і які вийшли на платформі Y (напрямки зв'язків як у розділі 1.4.3)
 FIND_BY_PLATFORM_AND_DESIGNER = """
 MATCH (d:Designer {name: $designer})<-[:DESIGNED_BY]-(g:Game)-[:ON_PLATFORM]->(p:Platform {name: $platform})
@@ -83,3 +97,44 @@ class Neo4jAdapter(GraphQueryPort):
                 lambda tx: list(tx.run(FIND_BY_PLATFORM_AND_DESIGNER, platform=platform,
                                        designer=designer, limit=limit)))
         return [r["game_id"] for r in records]
+
+    def find_games_by_studio_and_engine(self, studio: str, engine: str, limit: int = 100,
+                                        role: str = "any") -> List[int]:
+        rel = STUDIO_ROLE_RELS.get(role)
+        if not rel:
+            raise ValueError(f"Невідома роль студії: {role}")
+        query = (
+            f"MATCH (s:Studio {{name: $studio}})<-[:{rel}]-(g:Game)-[:USES_ENGINE]->(e:Engine {{name: $engine}}) "
+            "RETURN DISTINCT g.game_id AS game_id, g.name AS name ORDER BY name LIMIT $limit"
+        )
+        with self.driver.session(database=self.database) as session:
+            records = session.execute_read(
+                lambda tx: list(tx.run(query, studio=studio, engine=engine, limit=limit)))
+        return [r["game_id"] for r in records]
+
+    def find_games_by_genre(self, genre: str, platform: str = "", developer: str = "",
+                            publisher: str = "", limit: int = 100) -> List[int]:
+        """Ігри жанру (HAS_GENRE) з опційними зв'язками ON_PLATFORM, DEVELOPED_BY, PUBLISHED_BY."""
+        patterns = ["(g:Game)-[:HAS_GENRE]->(:Genre {name: $genre})"]
+        params = {"genre": genre, "limit": limit}
+        if platform:
+            patterns.append("(g)-[:ON_PLATFORM]->(:Platform {name: $platform})")
+            params["platform"] = platform
+        if developer:
+            patterns.append("(g)-[:DEVELOPED_BY]->(:Studio {name: $developer})")
+            params["developer"] = developer
+        if publisher:
+            patterns.append("(g)-[:PUBLISHED_BY]->(:Studio {name: $publisher})")
+            params["publisher"] = publisher
+        query = (
+            "MATCH " + ", ".join(patterns)
+            + " RETURN DISTINCT g.game_id AS game_id, g.name AS name ORDER BY name LIMIT $limit"
+        )
+        with self.driver.session(database=self.database) as session:
+            records = session.execute_read(lambda tx: list(tx.run(query, **params)))
+        return [r["game_id"] for r in records]
+
+    def count_games(self) -> int:
+        """Кількість вузлів Game (для перевірки, що дані не втрачено)."""
+        with self.driver.session(database=self.database) as session:
+            return session.run("MATCH (g:Game) RETURN count(g) AS n").single()["n"]

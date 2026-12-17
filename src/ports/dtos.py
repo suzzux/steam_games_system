@@ -39,6 +39,8 @@ class IngestReportDTO:
     """Результат пакетного завантаження (генератор / завантажувач датасету)."""
     processed: int = 0
     saved: int = 0
+    queued: int = 0
+    dropped: int = 0
     failed: int = 0
     errors: List[str] = field(default_factory=list)
 
@@ -132,6 +134,7 @@ class FacetsDTO:
     """Значення для випадних списків фільтрів."""
     genres: List[str] = field(default_factory=list)
     platforms: List[str] = field(default_factory=list)
+    engines: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -140,6 +143,7 @@ class SearchResultDTO:
     items: List[GameListItemDTO]
     source: str          # "redis" (кеш) | "elasticsearch" | "neo4j"
     elapsed_ms: float
+    snippets: Dict[int, str] = field(default_factory=dict)   # game_id -> фрагмент тексту з <mark>
 
 
 # ---------------------------------------------------------------- шардинг і map-reduce
@@ -189,8 +193,44 @@ class ShardDistributionDTO:
     size_mb: float
     chunks: int
     share: float = 0.0
+    status: str = "online"              # "online" | "offline"
+    queued: int = 0                     # документів у черзі очікування для цього шарду
+    queue_limit: int = 5000             # максимальний розмір черги
+    overflow: bool = False              # черга переповнена (потрібна дія адміністратора)
+    overflow_dropped: int = 0           # скільки записів не вмістилося після переповнення
+    written_total: int = 0              # лічильник операцій запису на шард (Redis stats:shard:written:*)
+    error: str = ""                     # причина недоступності шарду
+
+
+@dataclass
+class ShardQueueStatusDTO:
+    """Стан черги відкладеного запису для одного шарду."""
+    shard: str
+    status: str = "online"              # "online" | "offline"
+    queued: int = 0
+    max_size: int = 5000
+    overflow: bool = False
+    overflow_dropped: int = 0
+    overflow_since: str = ""
+    last_action: str = ""
+    healthy_shards: List[str] = field(default_factory=list)
+
+
+@dataclass
+class ShardQueueActionResultDTO:
+    """Результат дії над чергою (очищення, вивантаження на диск, перерозподіл, автодозапис)."""
+    shard: str
+    action: str                         # "clear" | "dump" | "redistribute" | "drain" | "restore"
+    processed: int
+    message: str
+    details: Dict[str, object] = field(default_factory=dict)
 
 
 @dataclass
 class MonitoringDTO:
     counters: Dict[str, int] = field(default_factory=dict)
+    documents_in_db: Optional[int] = None                          # кількість документів у MongoDB (через mongos)
+    recent_searches: List[dict] = field(default_factory=list)      # останні запити користувачів
+    config: Dict[str, object] = field(default_factory=dict)        # поточні значення повзунків
+    queued_total: int = 0                                          # всього документів у чергах недоступних шардів
+    overflow_alerts: List[ShardQueueStatusDTO] = field(default_factory=list)

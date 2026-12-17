@@ -35,7 +35,12 @@ class FakeGraph(GraphQueryPort):
     def upsert_games(self, games):
         for g in games:
             self.games[g.game_id] = {"designers": {d.name for d in g.designers},
-                                     "platforms": {p.name for p in g.platforms}}
+                                     "platforms": {p.name for p in g.platforms},
+                                     "genres": {gr.name for gr in g.genres},
+                                     "developers": {s.name for s in g.developers},
+                                     "publishers": {s.name for s in g.publishers},
+                                     "studios": {s.name for s in g.developers + g.publishers},
+                                     "engine": g.engine.name if g.engine else ""}
         return len(games)
 
     def delete_games(self, game_ids):
@@ -44,7 +49,27 @@ class FakeGraph(GraphQueryPort):
 
     def find_games_by_platform_and_designer(self, platform, designer, limit=100):
         self.calls += 1
-        return [i for i, g in sorted(self.games.items()) if platform in g["platforms"] and designer in g["designers"]]
+        return [i for i, g in sorted(self.games.items()) if platform in g["platforms"] and designer in g["designers"]][:limit]
+
+    def find_games_by_studio_and_engine(self, studio, engine, limit=100, role="any"):
+        self.calls += 1
+        key = {"any": "studios", "developer": "developers", "publisher": "publishers"}[role]
+        return [i for i, g in sorted(self.games.items()) if studio in g[key] and g["engine"] == engine][:limit]
+
+    def find_games_by_genre(self, genre, platform="", developer="", publisher="", limit=100):
+        self.calls += 1
+        out = []
+        for i, g in sorted(self.games.items()):
+            if genre not in g["genres"]:
+                continue
+            if platform and platform not in g["platforms"]:
+                continue
+            if developer and developer not in g["developers"]:
+                continue
+            if publisher and publisher not in g["publishers"]:
+                continue
+            out.append(i)
+        return out[:limit]
 
 
 class FakeCache(CachePort):
@@ -69,6 +94,21 @@ class FakeCache(CachePort):
 
     def set_json(self, key, value, ttl):
         self.data[key] = value
+
+    def delete(self, key):
+        self.data.pop(key, None)
+
+    def delete_by_prefix(self, prefix):
+        keys = [k for k in self.data if k.startswith(prefix)]
+        for k in keys:
+            del self.data[k]
+        return len(keys)
+
+    def push_to_list(self, key, value, max_len):
+        self.data[key] = ([value] + self.data.get(key, []))[:max_len]
+
+    def get_list(self, key):
+        return list(self.data.get(key, []))
 
     def increment(self, counter, amount=1):
         self.counters[counter] = self.counters.get(counter, 0) + amount

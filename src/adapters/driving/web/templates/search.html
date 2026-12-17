@@ -6,10 +6,11 @@
   <datalist id="suggest"></datalist>
   <button type="submit">Шукати</button>
 </form>
+{% if error %}<div class="meta"><b>{{ error }}</b></div>{% endif %}
 {% if result %}
 <div class="meta">Джерело списку ID: <b>{{ 'кеш Redis' if result.source == 'redis' else 'Elasticsearch' }}</b>;
   картки ігор: MongoDB; час: {{ result.elapsed_ms }} мс; знайдено: {{ result.items|length }}</div>
-{% set items = result.items %}{% include "_games_table.html" %}
+{% set items = result.items %}{% set snippets = result.snippets %}{% include "_games_table.html" %}
 {% endif %}
 <script>
 // автодоповнення назви: /api/autocomplete -> Elasticsearch (search_as_you_type)

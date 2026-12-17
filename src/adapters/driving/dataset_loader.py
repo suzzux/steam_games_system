@@ -1,9 +1,11 @@
 """Driving-адаптер data-generator: читає оброблений CSV датасету і передає рядки в IngestGameCommandPort."""
 import ast
 import csv
+import itertools
 import logging
 import sys
-from typing import Iterator, List
+import time
+from typing import Callable, Iterator, List, Optional
 
 from src.ports.inbound import IngestGameCommandPort
 from src.ports.dtos import GameCreateCommandDTO, IngestReportDTO
@@ -112,35 +114,97 @@ def row_to_command(row: dict) -> GameCreateCommandDTO:
     )
 
 
-def read_batches(path: str, batch_size: int) -> Iterator[List[GameCreateCommandDTO]]:
-    with open(path, encoding="utf-8", newline="") as f:
-        batch = []
-        for row in csv.DictReader(f):
-            batch.append(row_to_command(row))
-            if len(batch) >= batch_size:
-                yield batch
-                batch = []
-        if batch:
-            yield batch
+def read_rows(path: str, loop: bool = False) -> Iterator[GameCreateCommandDTO]:
+    """Рядки CSV по одному. loop=True - після кінця файлу читання починається спочатку:
+    повторні рядки замінюють уже існуючі документи (навантаження запитами на модифікацію)."""
+    while True:
+        rows = 0
+        with open(path, encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                rows += 1
+                yield row_to_command(row)
+        if not loop or rows == 0:
+            return
+        log.info("Файл %s прочитано до кінця, починаю спочатку (модифікація даних)", path)
+
+
+MAX_RATE = 5000
+WRITE_ATTEMPTS = 5          # вибори нового Primary в шарді тривають ~10-12 с, тому пакет повторюється
+RETRY_DELAY = 5             # с між спробами
 
 
 class DatasetLoader:
+    """Читає CSV і передає рядки пакетами в IngestGameCommandPort.
 
-    def __init__(self, command_port: IngestGameCommandPort, batch_size: int = 1000):
+    Швидкість задається функцією get_rate() (записів за секунду, значення повзунка з Redis
+    config:loader:rate). Перед кожним пакетом швидкість читається заново, тому зміна повзунка
+    діє одразу: пакет містить не більше rate рядків (і не більше batch_size), а після нього
+    завантажувач чекає, щоб за секунду пройшло не більше rate записів. 0 - пауза.
+    Якщо get_rate() повернула None (ключ ще не задано або Redis тимчасово недоступний),
+    зберігається останнє відоме значення повзунка, а до першого прочитаного значення діє default_rate.
+    Якщо get_rate не задано, дані пишуться з максимальною швидкістю.
+    """
+
+    def __init__(self, command_port: IngestGameCommandPort, batch_size: int = 1000,
+                 get_rate: Optional[Callable[[], Optional[int]]] = None, default_rate: int = 500):
         self.command_port = command_port
         self.batch_size = batch_size
+        self.get_rate = get_rate
+        self.default_rate = default_rate
+        self._last_rate: Optional[int] = None
 
-    def load(self, path: str, limit: int = None) -> IngestReportDTO:
+    def current_rate(self) -> Optional[int]:
+        if self.get_rate is None:
+            return None
+        rate = self.get_rate()
+        if rate is not None:
+            self._last_rate = min(MAX_RATE, max(0, int(rate)))
+        effective = self.default_rate if self._last_rate is None else self._last_rate
+        return min(MAX_RATE, max(0, int(effective)))
+
+    def _ingest_with_retry(self, batch) -> IngestReportDTO:
+        """Повторна спроба безпечна: save_many робить upsert за _id, тож дублікатів не буде."""
+        for attempt in range(1, WRITE_ATTEMPTS + 1):
+            try:
+                return self.command_port.ingest_many(batch)
+            except Exception as error:  # noqa: BLE001 - AutoReconnect, NotPrimaryError, тайм-аут тощо
+                if attempt == WRITE_ATTEMPTS:
+                    log.exception("Не вдалося записати пакет з %d рядків у MongoDB", len(batch))
+                    raise
+                log.warning("Пакет з %d рядків не записано (%s), спроба %d/%d через %d с",
+                            len(batch), type(error).__name__, attempt, WRITE_ATTEMPTS, RETRY_DELAY)
+                time.sleep(RETRY_DELAY)
+
+    def load(self, path: str, limit: int = None, loop: bool = False) -> IngestReportDTO:
         total = IngestReportDTO()
-        for batch in read_batches(path, self.batch_size):
+        rows = read_rows(path, loop=loop)
+        while limit is None or total.processed < limit:
+            rate = self.current_rate()
+            if rate == 0:                                    # пауза: чекаємо, поки повзунок зрушать
+                time.sleep(1)
+                continue
+            size = self.batch_size if rate is None else min(self.batch_size, rate)
             if limit is not None:
-                batch = batch[: max(0, limit - total.processed)]
-                if not batch:
-                    break
-            report = self.command_port.ingest_many(batch)
+                size = min(size, limit - total.processed)
+            batch = list(itertools.islice(rows, size))
+            if not batch:
+                break
+            started = time.monotonic()
+            report = self._ingest_with_retry(batch)
             total.processed += report.processed
             total.saved += report.saved
+            total.queued += report.queued
+            total.dropped += report.dropped
             total.failed += report.failed
             total.errors.extend(report.errors[: max(0, 20 - len(total.errors))])
-            log.info("Оброблено %d, збережено %d, з помилками %d", total.processed, total.saved, total.failed)
+            if report.queued or report.dropped:
+                log.info("Оброблено %d, збережено %d, у черзі %d, відхилено(переповнення) %d, з помилками %d "
+                         "(швидкість %s записів/с)",
+                         total.processed, total.saved, total.queued, total.dropped, total.failed,
+                         rate if rate is not None else "макс.")
+            else:
+                log.info("Оброблено %d, збережено %d, з помилками %d (швидкість %s записів/с)",
+                         total.processed, total.saved, total.failed, rate if rate is not None else "макс.")
+            if rate is not None:                             # пакет з n рядків має зайняти n / rate секунд
+                time.sleep(max(0.0, len(batch) / rate - (time.monotonic() - started)))
         return total

@@ -17,10 +17,71 @@
     <a href="/shards" class="{{ 'active' if path == '/shards' }}">Шарди</a>
     <a href="/analytics" class="{{ 'active' if path == '/analytics' }}">Map-Reduce</a>
     <a href="/monitoring" class="{{ 'active' if path == '/monitoring' }}">Моніторинг</a>
+    <a href="/logs" class="{{ 'active' if path == '/logs' }}">Логи</a>
   </nav>
 </header>
+<div id="global-overflow-alerts"></div>
 <main>
 {% block content %}{% endblock %}
 </main>
+{% if request.url.path != '/shards' %}
+<script>
+(function() {
+  const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+  const box = document.getElementById('global-overflow-alerts');
+  if (!box) return;
+
+  async function runQueueAction(shard, action) {
+    const r = await fetch(`/api/shards/${encodeURIComponent(shard)}/queue/${action}`, {method: 'POST'});
+    const data = await r.json();
+    if (!r.ok) {
+      alert(data.detail || 'Помилка виконання дії');
+      return;
+    }
+    alert(data.message || 'Готово');
+    pollAlerts();
+  }
+  window.__globalQueueAction = runQueueAction;
+
+  let polling = false;
+  async function pollAlerts() {
+    if (polling) return;
+    polling = true;
+    try {
+      const r = await fetch('/api/shards/queues');
+      if (!r.ok) return;
+      const data = await r.json();
+      const alerts = data.alerts || [];
+      if (!alerts.length) {
+        box.innerHTML = '';
+        return;
+      }
+      box.innerHTML = alerts.map(a => {
+        const targets = (a.healthy_shards || []).join(', ');
+        return `<div class="alert-banner">
+          <h3>СПОВІЩЕННЯ АДМІНІСТРАТОРУ: переповнення черги шарду ${esc(a.shard)}</h3>
+          <div>У черзі: <b>${a.queued} / ${a.max_size}</b> (не вмістилось: <b>${a.overflow_dropped}</b>, з ${esc(a.overflow_since)}).
+          Оберіть дію для накопичених даних:</div>
+          <div class="alert-actions">
+            <button type="button" onclick="window.__globalQueueAction('${esc(a.shard)}', 'clear')">1. Очистити чергу</button>
+            <button type="button" onclick="window.__globalQueueAction('${esc(a.shard)}', 'dump')">2. Вивантажити на жорсткий диск</button>
+            <button type="button" onclick="window.__globalQueueAction('${esc(a.shard)}', 'redistribute')"${targets ? '' : ' disabled'}>3. Перерозподілити між активними шардами${targets ? ' (' + esc(targets) + ')' : ''}</button>
+            <a class="button light" href="/shards">Відкрити «Шарди»</a>
+          </div>
+        </div>`;
+      }).join('');
+    } catch (_) {
+    } finally {
+      polling = false;
+    }
+  }
+  async function scheduleAlerts() {
+    await pollAlerts();
+    setTimeout(scheduleAlerts, 2000);
+  }
+  scheduleAlerts();
+})();
+</script>
+{% endif %}
 </body>
 </html>

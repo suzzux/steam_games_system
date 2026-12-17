@@ -1,13 +1,287 @@
 {% extends "base.html" %}
 {% block content %}
-<h1>Розподіл колекції games між шардами</h1>
-<p class="muted">Ключ шардування: { _id: "hashed" } (game_id). Дані: $collStats через mongos, чанки: config.chunks.</p>
-<table>
-  <tr><th>Шард</th><th class="num">Документів</th><th class="num">Розмір, МБ</th><th class="num">Чанків</th><th>Частка</th></tr>
-  {% for r in rows %}
-  <tr><td>{{ r.shard }}</td><td class="num">{{ r.documents }}</td><td class="num">{{ r.size_mb }}</td>
-      <td class="num">{{ r.chunks }}</td>
-      <td><div class="bar" style="width: {{ (r.share * 300)|round|int }}px"></div>{{ '%.1f'|format(r.share * 100) }}%</td></tr>
+<h1>Розподіл колекції games між шардами та відмовостійкість запису</h1>
+<p class="muted">Ключ шардування: { _id: "hashed" } (game_id). Дані оновлюються щосекунди напряму з кожного шарду; при відключенні одного шарду інші продовжують запис у звичайному режимі, а дані для відключеного накопичуються в черзі.</p>
+
+<div id="action-notice"></div>
+<div id="overflow-alerts">
+  {% for q in queues if q.overflow %}
+  <div class="alert-banner inline">
+    <h3>СПОВІЩЕННЯ АДМІНІСТРАТОРУ: черга шарду {{ q.shard }} переповнена!</h3>
+    <div>У черзі: <b>{{ q.queued }} / {{ q.max_size }}</b> (не вмістилось: <b>{{ q.overflow_dropped }}</b>, з {{ q.overflow_since }}). Оберіть дію:</div>
+    <div class="alert-actions">
+      <button type="button" onclick="queueAction('{{ q.shard }}', 'clear')">1. Очистити чергу</button>
+      <button type="button" onclick="queueAction('{{ q.shard }}', 'dump')">2. Вивантажити всі дані на жорсткий диск</button>
+      <button type="button" onclick="queueAction('{{ q.shard }}', 'redistribute')">3. Перерозподілити між іншими шардами ({{ q.healthy_shards|join(', ') }})</button>
+    </div>
+  </div>
   {% endfor %}
+</div>
+
+<div class="controls" style="margin: 12px 0;">
+  <label for="queue_max_size">Ліміт черги на один шард (док.)</label>
+  <input type="range" id="queue_max_size" min="100" max="50000" step="100" value="{{ queue_max_size }}">
+  <span><b id="queue_max_size_value">{{ queue_max_size }}</b> док.</span>
+</div>
+
+<table>
+  <thead>
+    <tr>
+      <th>Шард</th>
+      <th>Статус</th>
+      <th class="num">Документів</th>
+      <th class="num">Приріст, док/с</th>
+      <th class="num">Записів/с</th>
+      <th class="num">Розмір, МБ</th>
+      <th class="num">Чанків</th>
+      <th>Частка</th>
+      <th>Черга очікування</th>
+    </tr>
+  </thead>
+  <tbody id="shards-body">
+  {% for r in rows %}
+  <tr>
+    <td><b>{{ r.shard }}</b></td>
+    <td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
+    <td class="num">{{ r.documents }}</td>
+    <td class="num">-</td>
+    <td class="num">-</td>
+    <td class="num">{{ r.size_mb }}</td>
+    <td class="num">{{ r.chunks }}</td>
+    <td><div class="bar" style="width: {{ (r.share * 300)|round|int }}px"></div>{{ '%.1f'|format(r.share * 100) }}%</td>
+    <td>{{ r.queued }} / {{ r.queue_limit }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
 </table>
+
+<h2>Черги відкладеного запису та керування</h2>
+<table>
+  <thead>
+    <tr>
+      <th>Шард</th>
+      <th>Статус</th>
+      <th class="num">У черзі / ліміт</th>
+      <th class="num">Приріст черги/с</th>
+      <th class="num">Не вмістилось</th>
+      <th>Остання подія</th>
+      <th>Дії адміністратора</th>
+    </tr>
+  </thead>
+  <tbody id="queues-body">
+  {% for q in queues %}
+  <tr>
+    <td><b>{{ q.shard }}</b></td>
+    <td><span class="badge {{ q.status }}">{{ q.status }}</span>{% if q.overflow %} <span class="badge overflow">ПЕРЕПОВНЕННЯ</span>{% endif %}</td>
+    <td class="num">{{ q.queued }} / {{ q.max_size }}</td>
+    <td class="num">-</td>
+    <td class="num">{{ q.overflow_dropped }}</td>
+    <td>{{ q.last_action or '-' }}</td>
+    <td>
+      <button type="button" class="small-btn light" onclick="queueAction('{{ q.shard }}', 'clear')">Очистити</button>
+      <button type="button" class="small-btn light" onclick="queueAction('{{ q.shard }}', 'dump')">На диск</button>
+      <button type="button" class="small-btn light" onclick="queueAction('{{ q.shard }}', 'redistribute')">Перерозподілити</button>
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="7" class="muted">Кластер працює без черг або підключено не шардований MongoDB.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<h2>Дані, вивантажені на жорсткий диск (dumps/)</h2>
+<table>
+  <thead>
+    <tr>
+      <th>Файл</th>
+      <th>Шард</th>
+      <th class="num">Записів</th>
+      <th class="num">Розмір, КБ</th>
+      <th>Створено</th>
+      <th>Дії</th>
+    </tr>
+  </thead>
+  <tbody id="dumps-body">
+  {% for d in dumps %}
+  <tr>
+    <td>{{ d.filename }}</td>
+    <td>{{ d.shard or '-' }}</td>
+    <td class="num">{{ d.records }}</td>
+    <td class="num">{{ d.size_kb }}</td>
+    <td>{{ d.created_at }}</td>
+    <td>
+      <a class="button light small-btn" href="/api/shards/dumps/{{ d.filename }}">Завантажити</a>
+      <button type="button" class="small-btn light" onclick="restoreDump('{{ d.filename }}')">Дозаписати в БД</button>
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="6" class="muted">Файлів вивантаження ще немає.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<script>
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+const historySamples = [];          // ковзне вікно ~5 с для рівного відображення док/с без стрибків
+
+// Повзунок ліміту черги на один шард -> POST /api/config
+const qSlider = document.getElementById('queue_max_size');
+const qLabel = document.getElementById('queue_max_size_value');
+if (qSlider) {
+  let savedLimit = qSlider.value;
+  qSlider.addEventListener('input', () => qLabel.textContent = qSlider.value);
+  qSlider.addEventListener('change', async () => {
+    const r = await fetch('/api/config', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({queue_max_size: Number(qSlider.value)})
+    });
+    if (!r.ok) {
+      qSlider.value = qLabel.textContent = savedLimit;
+      showNotice((await r.json()).detail || 'Не вдалося зберегти ліміт черги');
+    } else {
+      savedLimit = qSlider.value;
+      showNotice(`Ліміт черги на один шард змінено на ${savedLimit} док.`);
+      refreshLive();
+    }
+  });
+}
+
+function showNotice(text) {
+  const el = document.getElementById('action-notice');
+  el.innerHTML = text ? `<div class="notice-box"><b>Повідомлення:</b> ${esc(text)}</div>` : '';
+}
+
+async function queueAction(shard, action) {
+  const r = await fetch(`/api/shards/${encodeURIComponent(shard)}/queue/${action}`, {method: 'POST'});
+  const data = await r.json();
+  if (!r.ok) {
+    showNotice(data.detail || 'Помилка виконання дії');
+    return;
+  }
+  showNotice(data.message || 'Операцію виконано');
+  await refreshLive();
+}
+
+async function restoreDump(filename) {
+  const r = await fetch(`/api/shards/dumps/${encodeURIComponent(filename)}/restore`, {method: 'POST'});
+  const data = await r.json();
+  if (!r.ok) {
+    showNotice(data.detail || 'Не вдалося відновити файл');
+    return;
+  }
+  showNotice(data.message || 'Файл відновлено');
+  await refreshLive();
+}
+
+let refreshing = false;
+async function refreshLive() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const r = await fetch('/api/shards/live');
+    if (!r.ok) return;
+    const data = await r.json();
+    const now = Date.now();
+    const baseSample = historySamples.length ? historySamples[0] : null;
+    const sec = baseSample ? Math.max(0.5, (now - baseSample.time) / 1000) : null;
+
+    // 1. Банер переповнення для адміністратора
+    const alerts = data.alerts || [];
+    document.getElementById('overflow-alerts').innerHTML = alerts.map(a => {
+      const targets = (a.healthy_shards || []).join(', ');
+      return `<div class="alert-banner inline">
+        <h3>СПОВІЩЕННЯ АДМІНІСТРАТОРУ: черга недоступного шарду ${esc(a.shard)} переповнена!</h3>
+        <div>У черзі накопичено <b>${a.queued} / ${a.max_size}</b> док. (понад ліміт відхилено: <b>${a.overflow_dropped}</b>, з ${esc(a.overflow_since)}).
+        Інші активні шарди (${esc(targets || '-')}) продовжують запис у штатному режимі. Оберіть дію для черги:</div>
+        <div class="alert-actions">
+          <button type="button" onclick="queueAction('${esc(a.shard)}', 'clear')">1. Очистити чергу</button>
+          <button type="button" onclick="queueAction('${esc(a.shard)}', 'dump')">2. Вивантажити всі дані на жорсткий диск</button>
+          <button type="button" onclick="queueAction('${esc(a.shard)}', 'redistribute')"${targets ? '' : ' disabled'}>3. Перерозподілити дані між іншими шардами${targets ? ' (' + esc(targets) + ')' : ''}</button>
+        </div>
+      </div>`;
+    }).join('');
+
+    // 2. Таблиця шардів з живою швидкістю запису на кожен шард
+    const shards = data.shards || [];
+    const nextShards = {};
+    document.getElementById('shards-body').innerHTML = shards.map(s => {
+      const prev = baseSample ? baseSample.shards[s.shard] : null;
+      const docRate = (prev && sec && s.status === 'online') ? Math.max(0, Math.round((s.documents - prev.documents) / sec)) : (s.status === 'offline' ? 0 : null);
+      const writeRate = (prev && sec) ? Math.max(0, Math.round((s.written_total - prev.written_total) / sec)) : null;
+      nextShards[s.shard] = {documents: s.documents, written_total: s.written_total, queued: s.queued};
+      const pct = s.queue_limit > 0 ? Math.min(100, Math.round((s.queued / s.queue_limit) * 100)) : 0;
+      const docLabel = s.status === 'offline' ? `${s.documents} <span class="muted">(ост.)</span>` : String(s.documents);
+      const overflowBadge = s.overflow ? ' <span class="badge overflow">ПЕРЕПОВНЕННЯ</span>' : '';
+      return `<tr>
+        <td><b>${esc(s.shard)}</b></td>
+        <td><span class="badge ${esc(s.status)}">${esc(s.status)}</span></td>
+        <td class="num">${docLabel}</td>
+        <td class="num">${docRate === null ? '-' : '+' + docRate + '/с'}</td>
+        <td class="num">${writeRate === null ? '-' : writeRate + '/с'}</td>
+        <td class="num">${s.size_mb}</td>
+        <td class="num">${s.chunks}</td>
+        <td><div class="bar" style="width: ${Math.round(s.share * 220)}px"></div>${(s.share * 100).toFixed(1)}%</td>
+        <td>
+          <span class="queue-bar-wrap"><div class="queue-bar-fill" style="width:${pct}%"></div></span>
+          <b>${s.queued}</b> / ${s.queue_limit}${overflowBadge}
+        </td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="9" class="muted">Немає даних про шарди</td></tr>';
+
+    // 3. Таблиця черг і ручних дій
+    const queues = data.queues || [];
+    const nextQueues = {};
+    document.getElementById('queues-body').innerHTML = queues.map(q => {
+      const prev = baseSample ? baseSample.queues[q.shard] : null;
+      const qRate = (prev && sec) ? Math.round((q.queued - prev.queued) / sec) : null;
+      nextQueues[q.shard] = {queued: q.queued};
+      const qRateText = qRate === null ? '-' : (qRate > 0 ? `+${qRate}/с` : `${qRate}/с`);
+      const disabled = q.queued === 0 && !q.overflow ? ' disabled' : '';
+      const drainBtn = (q.status === 'online' && q.queued > 0)
+        ? ` <button type="button" class="small-btn" onclick="queueAction('${esc(q.shard)}', 'drain')">Дозаписати</button>` : '';
+      return `<tr>
+        <td><b>${esc(q.shard)}</b></td>
+        <td><span class="badge ${esc(q.status)}">${esc(q.status)}</span>${q.overflow ? ' <span class="badge overflow">ПЕРЕПОВНЕННЯ</span>' : ''}</td>
+        <td class="num"><b>${q.queued}</b> / ${q.max_size}</td>
+        <td class="num">${qRateText}</td>
+        <td class="num">${q.overflow_dropped}</td>
+        <td>${esc(q.last_action || '-')}</td>
+        <td>
+          <button type="button" class="small-btn light" onclick="queueAction('${esc(q.shard)}', 'clear')"${disabled}>Очистити</button>
+          <button type="button" class="small-btn light" onclick="queueAction('${esc(q.shard)}', 'dump')"${disabled}>На диск</button>
+          <button type="button" class="small-btn light" onclick="queueAction('${esc(q.shard)}', 'redistribute')"${disabled || !(q.healthy_shards || []).length ? ' disabled' : ''}>Перерозподілити</button>${drainBtn}
+        </td>
+      </tr>`;
+    }).join('') || '<tr><td colspan="7" class="muted">Черг ще немає.</td></tr>';
+
+    // 4. Таблиця вивантажених файлів на жорсткому диску
+    const dumps = data.dumps || [];
+    document.getElementById('dumps-body').innerHTML = dumps.map(d => `<tr>
+      <td>${esc(d.filename)}</td>
+      <td>${esc(d.shard || '-')}</td>
+      <td class="num">${d.records}</td>
+      <td class="num">${d.size_kb}</td>
+      <td>${esc(d.created_at)}</td>
+      <td>
+        <a class="button light small-btn" href="/api/shards/dumps/${encodeURIComponent(d.filename)}">Завантажити</a>
+        <button type="button" class="small-btn light" onclick="restoreDump('${esc(d.filename)}')">Дозаписати в БД</button>
+      </td>
+    </tr>`).join('') || '<tr><td colspan="6" class="muted">Файлів вивантаження ще немає.</td></tr>';
+
+    historySamples.push({time: now, shards: nextShards, queues: nextQueues});
+    while (historySamples.length > 5 && now - historySamples[0].time > 5000) {
+      historySamples.shift();
+    }
+  } catch (_) {
+  } finally {
+    refreshing = false;
+  }
+}
+
+async function scheduleRefresh() {
+  await refreshLive();
+  setTimeout(scheduleRefresh, 1000);
+}
+scheduleRefresh();
+</script>
 {% endblock %}

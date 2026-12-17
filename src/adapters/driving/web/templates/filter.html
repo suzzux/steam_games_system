@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 {% block content %}
-<h1>Ігри дизайнера на платформі</h1>
+<h1>Фільтр за зв'язками (Neo4j)</h1>
+<p class="muted">Усі 6 типів зв'язків Neo4j в інтерфейсі: <code>DESIGNED_BY</code>, <code>ON_PLATFORM</code>, <code>DEVELOPED_BY</code>, <code>PUBLISHED_BY</code>, <code>USES_ENGINE</code>, <code>HAS_GENRE</code>.</p>
+
+<h2>1. Ігри гейм-дизайнера на платформі <span class="muted">(DESIGNED_BY + ON_PLATFORM)</span></h2>
 <form class="filters" method="get" action="/filter">
   <label>Гейм-дизайнер<input name="designer" size="30" value="{{ designer }}" required></label>
   <label>Платформа
@@ -8,8 +11,43 @@
       <option {{ 'selected' if platform == p }}>{{ p }}</option>{% endfor %}</select></label>
   <button type="submit">Знайти</button>
 </form>
+
+<h2>2. Ігри студії на рушії <span class="muted">(DEVELOPED_BY / PUBLISHED_BY + USES_ENGINE)</span></h2>
+<form class="filters" method="get" action="/filter">
+  <label>Студія<input name="studio" size="28" value="{{ studio }}" required></label>
+  <label>Роль студії
+    <select name="role">
+      <option value="any" {{ 'selected' if role == 'any' or not role }}>Розробник або видавець</option>
+      <option value="developer" {{ 'selected' if role == 'developer' }}>Тільки розробник (DEVELOPED_BY)</option>
+      <option value="publisher" {{ 'selected' if role == 'publisher' }}>Тільки видавець (PUBLISHED_BY)</option>
+    </select></label>
+  <label>Рушій
+    <select name="engine">{% for e in facets.engines %}
+      <option {{ 'selected' if engine == e }}>{{ e }}</option>{% endfor %}</select></label>
+  <button type="submit">Знайти</button>
+</form>
+
+<h2>3. Ігри за жанром та зв'язками <span class="muted">(HAS_GENRE + опційно ON_PLATFORM, DEVELOPED_BY, PUBLISHED_BY)</span></h2>
+<form class="filters" method="get" action="/filter">
+  <label>Жанр (HAS_GENRE)
+    <select name="genre" required>
+      <option value="">-- оберіть жанр --</option>
+      {% for g in facets.genres %}
+      <option value="{{ g }}" {{ 'selected' if genre == g }}>{{ g }}</option>{% endfor %}
+    </select></label>
+  <label>Платформа (опційно)
+    <select name="genre_platform">
+      <option value="">Будь-яка</option>
+      {% for p in facets.platforms %}
+      <option value="{{ p }}" {{ 'selected' if genre_platform == p }}>{{ p }}</option>{% endfor %}
+    </select></label>
+  <label>Розробник (DEVELOPED_BY, опційно)<input name="developer" size="22" value="{{ developer }}"></label>
+  <label>Видавець (PUBLISHED_BY, опційно)<input name="publisher" size="22" value="{{ publisher }}"></label>
+  <button type="submit">Знайти</button>
+</form>
+
 {% if result %}
-<div class="meta">Джерело списку ID: <b>{{ 'кеш Redis' if result.source == 'redis' else 'Neo4j (обхід графа)' }}</b>;
+<div class="meta">Запит: {{ result.query }}; джерело списку ID: <b>{{ 'кеш Redis' if result.source == 'redis' else 'Neo4j (обхід графа)' }}</b>;
   картки ігор: MongoDB; час: {{ result.elapsed_ms }} мс; знайдено: {{ result.items|length }}</div>
 {% set items = result.items %}{% include "_games_table.html" %}
 {% endif %}

@@ -47,22 +47,31 @@ class GameCommandService(IngestGameCommandPort, UpdateGameCommandPort, DeleteGam
                 if len(report.errors) < 20:
                     report.errors.append(f"{command.game_id}: {error}")
         if games:
-            report.saved = self.document_repo.save_many(games)
-            for game in games:
-                self.event_publisher.publish_game_created_event(game.game_id)
-            self.event_publisher.flush()
+            saved_ids, queued, dropped = self.document_repo.save_many_detailed(games)
+            report.saved = len(saved_ids)
+            report.queued = queued
+            report.dropped = dropped
+            # Події Kafka публікуємо тільки для ігор, які реально записані в MongoDB (для ігор у черзі
+            # події опублікуються автоматично після повернення шарду або перерозподілу).
+            for game_id in saved_ids:
+                self.event_publisher.publish_game_created_event(game_id)
+            if saved_ids:
+                self.event_publisher.flush()
         if self.cache:
             self.cache.increment(COUNTER_PROCESSED, report.processed)
-            self.cache.increment(COUNTER_SAVED, report.saved)
+            if report.saved:
+                self.cache.increment(COUNTER_SAVED, report.saved)
             if report.failed:
                 self.cache.increment(COUNTER_FAILED, report.failed)
         return report
 
     # ------------------------------------------------------------ update
     def update_game(self, command: GameCreateCommandDTO) -> int:
-        if command.game_id is None or self.document_repo.find_by_id(command.game_id) is None:
-            raise KeyError(f"Гру {command.game_id} не знайдено")
+        if command.game_id is None:
+            raise KeyError("Гру без id не знайдено")
         game = command_to_game(command, int(command.game_id))
+        # окремої перевірки «чи існує гра» з Secondary немає: щойно створена гра могла ще не дійти до Secondary,
+        # і редагування отримувало б помилкову 404. update сам кидає KeyError, якщо в Primary гри немає
         self.document_repo.update(game)
         self.event_publisher.publish_game_created_event(game.game_id)   # подія «гра змінилась»
         self.event_publisher.flush()

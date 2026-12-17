@@ -16,14 +16,14 @@ wait_primary() {
   done
 }
 
-for host in cfg1 shard1a shard1b shard1c shard2a shard2b shard2c; do wait_for "$host:27017"; done
+for host in cfg1 shard1a shard1b shard1c shard2a shard2b shard2c shard3a shard3b shard3c; do wait_for "$host:27017"; done
 
 echo "== Replica set конфігураційного сервера"
 mongosh --host cfg1:27017 --quiet --eval '
 try { rs.status(); print("cfgrs вже ініціалізовано") }
 catch (e) { rs.initiate({_id: "cfgrs", configsvr: true, members: [{_id: 0, host: "cfg1:27017"}]}) }'
 
-for s in 1 2; do
+for s in 1 2 3; do
   echo "== Replica set rs-shard$s"
   mongosh --host "shard${s}a:27017" --quiet --eval "
   try { rs.status(); print('rs-shard$s вже ініціалізовано') }
@@ -36,6 +36,7 @@ done
 wait_primary cfg1:27017
 wait_primary shard1a:27017
 wait_primary shard2a:27017
+wait_primary shard3a:27017
 wait_for mongos:27017
 
 echo "== Додавання шардів і шардування колекції"

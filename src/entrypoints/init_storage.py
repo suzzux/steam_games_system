@@ -12,8 +12,8 @@ log = logging.getLogger("steam_app")
 
 def main():
     settings = Settings()
-    setup_logging(settings)
-    c = build_adapters(settings, with_publisher=False)
+    setup_logging(settings, "app-init")
+    c = build_adapters(settings, with_publisher=False, strict=True)
     c.repository.ensure_indexes()
     log.info("MongoDB: вторинні індекси створено")
     c.search.ensure_index()

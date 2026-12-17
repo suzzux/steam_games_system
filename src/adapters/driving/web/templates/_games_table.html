@@ -4,7 +4,8 @@
   {% for g in items %}
   <tr>
     <td class="num">{{ g.game_id }}</td>
-    <td><a href="/games/{{ g.game_id }}">{{ g.name }}</a></td>
+    <td><a href="/games/{{ g.game_id }}">{{ g.name }}</a>
+      {% if snippets and snippets.get(g.game_id) %}<div class="snippet">{{ snippets[g.game_id]|safe }}</div>{% endif %}</td>
     <td>{{ g.release_date or 'ще не вийшла' }}</td>
     <td class="num">{{ '%.2f'|format(g.price) }}</td>
     <td>{{ g.genres|join(', ') }}</td>

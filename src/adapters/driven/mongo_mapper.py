@@ -1,6 +1,11 @@
-"""Перетворення доменної сутності Game <-> документ MongoDB (поля як у таблиці 1.2 звіту)."""
+"""Перетворення доменної сутності Game <-> документ MongoDB (поля як у таблиці 1.2 звіту).
+
+game_to_model / model_to_game - для ORM-моделі GameDocument (MongoEngine),
+game_to_document / document_to_game - для пакетного запису через драйвер (bulk_write).
+"""
 from src.domain.entities import Game, Studio, Designer, Genre, Platform, Engine
 from src.domain.value_objects import Price, AgeRestriction, ReleaseDate
+from src.adapters.driven.mongo_models import GameDocument
 
 
 def game_to_document(game: Game) -> dict:
@@ -66,3 +71,13 @@ def document_to_game(doc: dict) -> Game:
         supported_languages=doc.get("supported_languages", []),
         full_audio_languages=doc.get("full_audio_languages", []),
     )
+
+
+def game_to_model(game: Game) -> GameDocument:
+    fields = game_to_document(game)
+    fields["game_id"] = fields.pop("_id")
+    return GameDocument(**fields)
+
+
+def model_to_game(model: GameDocument) -> Game:
+    return document_to_game(model.to_mongo().to_dict())

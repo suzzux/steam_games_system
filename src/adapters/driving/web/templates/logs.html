@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Логи</h1>
+
+<h2>Рівні логування сервісів</h2>
+<form class="filters" id="levels">
+  {% for s in services %}
+  <label>{{ s }}
+    <select name="{{ s }}">
+      <option value="">з .env</option>
+      {% for l in levels %}<option {{ 'selected' if config.get('log_level:' ~ s) == l }}>{{ l }}</option>{% endfor %}
+    </select>
+  </label>
+  {% endfor %}
+  <button type="submit">Застосувати</button>
+  <span class="muted">Сервіс перевіряє рівень раз на 5 с (ключ Redis config:log_level:{сервіс}).</span>
+</form>
+
+<h2>Логи в реальному часі</h2>
+<form class="filters" id="live">
+  <span>Сервіси:</span>
+  {% for s in services %}<label style="flex-direction: row"><input type="checkbox" name="service" value="{{ s }}" checked> {{ s }}</label>{% endfor %}
+  <span>Рівні:</span>
+  {% for l in levels %}<label style="flex-direction: row"><input type="checkbox" name="level" value="{{ l }}" checked> {{ l }}</label>{% endfor %}
+  <button type="button" id="pause" class="light">Пауза</button>
+</form>
+<div id="log" class="logbox"></div>
+
+<h2>Пошук по логах</h2>
+<form class="filters" id="search">
+  <label>Текст<input name="q" size="30"></label>
+  <label>Рівень<select name="level"><option value="">усі</option>{% for l in levels %}<option>{{ l }}</option>{% endfor %}</select></label>
+  <label>Сервіс<select name="service"><option value="">усі</option>{% for s in services %}<option>{{ s }}</option>{% endfor %}</select></label>
+  <label>Від<input type="datetime-local" name="since"></label>
+  <label>До<input type="datetime-local" name="until"></label>
+  <button type="submit">Шукати</button>
+</form>
+<div class="meta" id="found_meta" style="display:none"></div>
+<div id="found"></div>
+
+<script>
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]));
+const line = e => `<div class="${esc(e.level)}" data-service="${esc(e.service)}" data-level="${esc(e.level)}">${esc(e.text)}</div>`;
+
+// ---- рівні логування -> POST /api/config
+document.getElementById('levels').addEventListener('submit', async ev => {
+  ev.preventDefault();
+  const body = {};
+  for (const sel of ev.target.querySelectorAll('select')) if (sel.value) body['log_level:' + sel.name] = sel.value;
+  const r = await fetch('/api/config', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  if (!r.ok) alert((await r.json()).detail);          // наприклад, Redis недоступний - рівні не змінено
+});
+
+// ---- вивід у реальному часі: Server-Sent Events з /api/logs/stream
+const box = document.getElementById('log'), live = document.getElementById('live');
+let paused = false;
+const checked = name => new Set([...live.querySelectorAll(`input[name=${name}]:checked`)].map(i => i.value));
+function applyFilter() {
+  const services = checked('service'), levels = checked('level');
+  for (const row of box.children)
+    row.style.display = services.has(row.dataset.service) && levels.has(row.dataset.level) ? '' : 'none';
+}
+live.addEventListener('change', applyFilter);
+document.getElementById('pause').addEventListener('click', ev => {
+  paused = !paused; ev.target.textContent = paused ? 'Продовжити' : 'Пауза';
+});
+const source = new EventSource('/api/logs/stream');    // браузер сам перепідключається після обриву
+source.onmessage = msg => {
+  if (paused) return;
+  box.insertAdjacentHTML('beforeend', line(JSON.parse(msg.data)));
+  while (box.children.length > 500) box.firstElementChild.remove();   // на екрані останні 500 рядків
+  applyFilter();
+  box.scrollTop = box.scrollHeight;
+};
+
+// ---- пошук: /api/logs/search (до 200 рядків, від новіших до старіших)
+document.getElementById('search').addEventListener('submit', async ev => {
+  ev.preventDefault();
+  const params = new URLSearchParams(new FormData(ev.target));
+  const rows = await (await fetch('/api/logs/search?' + params)).json();
+  const meta = document.getElementById('found_meta');
+  meta.style.display = ''; meta.textContent = 'Знайдено рядків: ' + rows.length + (rows.length === 200 ? ' (показано перші 200)' : '');
+  document.getElementById('found').innerHTML = `<div class="logbox" style="height:auto;max-height:400px">${rows.map(line).join('')}</div>`;
+});
+</script>
+{% endblock %}
