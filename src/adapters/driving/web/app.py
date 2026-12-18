@@ -18,7 +18,10 @@ from fastapi.templating import Jinja2Templates
 
 from src.adapters.driving.api_controller import GameAPIController
 from src.adapters.driving.web.log_reader import LogReader
-from src.ports.outbound import DuplicateGameError, GameQueuedError, SearchUnavailableError, StorageUnavailableError
+from src.ports.dtos import FacetsDTO
+from src.ports.outbound import (
+    DuplicateGameError, GameQueuedError, GraphUnavailableError, SearchUnavailableError, StorageUnavailableError,
+)
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +87,12 @@ def describe_error(exc: Exception):
     return 500, f"Внутрішня помилка сервера ({type(exc).__name__}). Подробиці - на сторінці «Логи» (web.log)."
 
 
+def _projection_unavailable_message(feature: str, storage: str) -> str:
+    return (f"{feature} тимчасово недоступний: {storage} не відповідає. Дані не втрачено: гра є в MongoDB "
+            f"і в каталозі, а подія про неї чекає в Kafka й буде оброблена після запуску {storage}. "
+            "Запити, результат яких уже є в кеші Redis, працюють.")
+
+
 def to_json(obj):
     return dataclasses.asdict(obj) if dataclasses.is_dataclass(obj) else obj
 
@@ -115,12 +124,29 @@ def create_app(controller: GameAPIController, log_dir: str = "logs") -> FastAPI:
 
     @app.exception_handler(SearchUnavailableError)
     async def search_unavailable(request: Request, exc: SearchUnavailableError):
-        message = ("Пошук тимчасово недоступний: Elasticsearch не відповідає. Дані не втрачено: гра є в MongoDB "
-                   "і в каталозі, а подія про неї чекає в Kafka й буде оброблена після запуску Elasticsearch. "
-                   "Запити, результат яких уже є в кеші Redis, працюють.")
+        message = _projection_unavailable_message("Пошук", "Elasticsearch")
         if request.url.path.startswith("/api/"):
             return JSONResponse({"detail": message}, status_code=503)
         return render(request, "search.html", 503, q=request.query_params.get("q", ""), result=None, error=message)
+
+    @app.exception_handler(GraphUnavailableError)
+    async def graph_unavailable(request: Request, exc: GraphUnavailableError):
+        message = _projection_unavailable_message("Фільтр за зв'язками", "Neo4j")
+        if request.url.path.startswith("/api/"):
+            return JSONResponse({"detail": message}, status_code=503)
+        try:
+            facets = controller.facets()
+        except StorageUnavailableError:
+            facets = FacetsDTO()
+        qp = request.query_params
+        return render(
+            request, "filter.html", 503,
+            platform=qp.get("platform", ""), designer=qp.get("designer", ""),
+            studio=qp.get("studio", ""), engine=qp.get("engine", ""), role=qp.get("role", "any"),
+            genre=qp.get("genre", ""), genre_platform=qp.get("genre_platform", ""),
+            developer=qp.get("developer", ""), publisher=qp.get("publisher", ""),
+            result=None, facets=facets, error=message,
+        )
 
     @app.exception_handler(StorageUnavailableError)
     async def storage_unavailable(request: Request, exc: StorageUnavailableError):

@@ -46,6 +46,7 @@
   <button type="submit">Знайти</button>
 </form>
 
+{% if error %}<div class="meta"><b>{{ error }}</b></div>{% endif %}
 {% if result %}
 <div class="meta">Запит: {{ result.query }}; джерело списку ID: <b>{{ 'кеш Redis' if result.source == 'redis' else 'Neo4j (обхід графа)' }}</b>;
   картки ігор: MongoDB; час: {{ result.elapsed_ms }} мс; знайдено: {{ result.items|length }}</div>

@@ -9,7 +9,7 @@
   <input type="range" id="loader_rate" min="0" max="5000" step="10" value="{{ data.config.loader_rate if data.config.loader_rate is not none else 500 }}">
   <b id="loader_rate_value">{{ data.config.loader_rate if data.config.loader_rate is not none else 500 }}</b>
   <label for="reader_rate">Фонове читання (load-reader), запитів/с; 0 - вимкнено</label>
-  <input type="range" id="reader_rate" min="0" max="1000" step="10" value="{{ data.config.reader_rate or 0 }}">
+  <input type="range" id="reader_rate" min="0" max="200" step="10" value="{{ data.config.reader_rate or 0 }}">
   <b id="reader_rate_value">{{ data.config.reader_rate or 0 }}</b>
   <label for="queue_max_size">Ліміт черги недоступного шарду, док.</label>
   <input type="range" id="queue_max_size" min="100" max="50000" step="100" value="{{ data.config.queue_max_size if data.config.queue_max_size is not none else 5000 }}">

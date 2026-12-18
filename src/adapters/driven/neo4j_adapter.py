@@ -1,6 +1,8 @@
 from typing import List
 
-from src.ports.outbound import GraphQueryPort
+from neo4j.exceptions import ServiceUnavailable, SessionExpired, TransientError
+
+from src.ports.outbound import GraphQueryPort, GraphUnavailableError
 from src.domain.entities import Game
 
 CONSTRAINTS = [
@@ -76,27 +78,42 @@ class Neo4jAdapter(GraphQueryPort):
         self.driver = driver
         self.database = database
 
+    def _call(self, fn):
+        """Помилки з'єднання і DNS (контейнер зупинено) перетворюються на GraphUnavailableError,
+        щоб сервіс не залежав від класів помилок драйвера neo4j."""
+        try:
+            with self.driver.session(database=self.database) as session:
+                return fn(session)
+        except (ServiceUnavailable, SessionExpired, TransientError, OSError) as error:
+            raise GraphUnavailableError(f"Neo4j недоступний ({type(error).__name__})") from error
+        except ValueError as error:
+            # Коли контейнер neo4j зупинено в Docker Compose, DNS не резолвить хост і драйвер кидає ValueError.
+            if "cannot resolve address" in str(error).lower() or isinstance(error.__cause__, OSError):
+                raise GraphUnavailableError(f"Neo4j недоступний ({type(error).__name__})") from error
+            raise
+
+    def _query_game_ids(self, query: str, **params) -> List[int]:
+        records = self._call(lambda session: session.execute_read(lambda tx: list(tx.run(query, **params))))
+        return [r["game_id"] for r in records]
+
     def ensure_constraints(self) -> None:
-        with self.driver.session(database=self.database) as session:
+        def run(session):
             for statement in CONSTRAINTS:
                 session.run(statement).consume()
+        self._call(run)
 
     def upsert_games(self, games: List[Game]) -> int:
         rows = [game_to_row(g) for g in games]
-        with self.driver.session(database=self.database) as session:
-            session.execute_write(lambda tx: tx.run(UPSERT_GAMES, rows=rows).consume())
+        self._call(lambda session: session.execute_write(lambda tx: tx.run(UPSERT_GAMES, rows=rows).consume()))
         return len(rows)
 
     def delete_games(self, game_ids: List[int]) -> None:
-        with self.driver.session(database=self.database) as session:
-            session.execute_write(lambda tx: tx.run(DELETE_GAMES, ids=list(game_ids)).consume())
+        ids = list(game_ids)
+        self._call(lambda session: session.execute_write(lambda tx: tx.run(DELETE_GAMES, ids=ids).consume()))
 
     def find_games_by_platform_and_designer(self, platform: str, designer: str, limit: int = 100) -> List[int]:
-        with self.driver.session(database=self.database) as session:
-            records = session.execute_read(
-                lambda tx: list(tx.run(FIND_BY_PLATFORM_AND_DESIGNER, platform=platform,
-                                       designer=designer, limit=limit)))
-        return [r["game_id"] for r in records]
+        return self._query_game_ids(FIND_BY_PLATFORM_AND_DESIGNER, platform=platform,
+                                    designer=designer, limit=limit)
 
     def find_games_by_studio_and_engine(self, studio: str, engine: str, limit: int = 100,
                                         role: str = "any") -> List[int]:
@@ -107,10 +124,7 @@ class Neo4jAdapter(GraphQueryPort):
             f"MATCH (s:Studio {{name: $studio}})<-[:{rel}]-(g:Game)-[:USES_ENGINE]->(e:Engine {{name: $engine}}) "
             "RETURN DISTINCT g.game_id AS game_id, g.name AS name ORDER BY name LIMIT $limit"
         )
-        with self.driver.session(database=self.database) as session:
-            records = session.execute_read(
-                lambda tx: list(tx.run(query, studio=studio, engine=engine, limit=limit)))
-        return [r["game_id"] for r in records]
+        return self._query_game_ids(query, studio=studio, engine=engine, limit=limit)
 
     def find_games_by_genre(self, genre: str, platform: str = "", developer: str = "",
                             publisher: str = "", limit: int = 100) -> List[int]:
@@ -130,11 +144,8 @@ class Neo4jAdapter(GraphQueryPort):
             "MATCH " + ", ".join(patterns)
             + " RETURN DISTINCT g.game_id AS game_id, g.name AS name ORDER BY name LIMIT $limit"
         )
-        with self.driver.session(database=self.database) as session:
-            records = session.execute_read(lambda tx: list(tx.run(query, **params)))
-        return [r["game_id"] for r in records]
+        return self._query_game_ids(query, **params)
 
     def count_games(self) -> int:
         """Кількість вузлів Game (для перевірки, що дані не втрачено)."""
-        with self.driver.session(database=self.database) as session:
-            return session.run("MATCH (g:Game) RETURN count(g) AS n").single()["n"]
+        return self._call(lambda session: session.run("MATCH (g:Game) RETURN count(g) AS n").single()["n"])

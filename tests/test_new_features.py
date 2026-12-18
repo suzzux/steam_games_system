@@ -1,7 +1,10 @@
 """Тести для доробок: стемінг, підсвічування, останні запити, 409, лічильник id, недоступний Redis,
 повзунок швидкості, фонове читання, налаштування з UI, логи."""
 import csv
+import html
 import random
+import threading
+import time
 
 import fakeredis
 import pytest
@@ -19,9 +22,9 @@ from src.adapters.driving.web.app import create_app
 from src.adapters.driving.web.log_reader import LogReader
 from src.domain.services import QueryNormalizer
 from src.ports.dtos import GameCreateCommandDTO
-from src.ports.outbound import DuplicateGameError
+from src.ports.outbound import DuplicateGameError, GraphUnavailableError
 from src.services.analytics_service import MonitoringService
-from tests.fakes import FakeSearch
+from tests.fakes import FakeGraph, FakeSearch
 
 
 # ---------------------------------------------------------------- нормалізація і пошук
@@ -222,6 +225,43 @@ def test_background_reader_counts_and_repeats(system):
     assert system["cache"].get_list("search:recent") == []      # фонові запити не видно в «останніх запитах»
 
 
+def test_background_reader_updates_counters_incrementally_and_stops_promptly(system):
+    """На високій швидкості (1000/с) stats:reader:total оновлюється під час роботи,
+    а не лише після завершення всіх 1000 запитів, і реагує на зупинку повзунком."""
+    qry = system["qry"]
+    current = {"rate": 1000}
+
+    class SlowReader(BackgroundReader):
+        def execute(self, query):
+            time.sleep(0.03)
+
+    reader = SlowReader(
+        details=qry, catalog=qry, search=qry, relations=qry, cache=system["cache"],
+        get_rate=lambda: current["rate"], threads=4, flush_interval=0.05, rate_check_interval=0.05,
+    )
+    stop = threading.Event()
+    worker = threading.Thread(target=reader.run_forever, kwargs={"stop_event": stop}, daemon=True)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and system["cache"].counters.get("stats:reader:total", 0) == 0:
+            time.sleep(0.02)
+        mid_total = system["cache"].counters.get("stats:reader:total", 0)
+        assert 0 < mid_total < 1000
+
+        # Зменшення повзунка до 0 має зупинити відправку нових запитів без дочікування всіх 1000
+        current["rate"] = 0
+        time.sleep(0.25)
+        after_pause = system["cache"].counters.get("stats:reader:total", 0)
+        time.sleep(0.15)
+        assert system["cache"].counters.get("stats:reader:total", 0) == after_pause
+        assert after_pause < 500
+    finally:
+        stop.set()
+        worker.join(timeout=2.0)
+        reader.pool.shutdown(wait=False)
+
+
 # ---------------------------------------------------------------- налаштування з UI і моніторинг
 def test_config_from_ui(system):
     monitoring = MonitoringService(system["cache"], system["repo"])
@@ -403,3 +443,151 @@ def test_search_page_when_elasticsearch_is_down(system):
     assert cached.status_code == 200 and cached.json()["source"] == "redis"
     statuses = [r["status"] for r in system["cache"].get_list("search:recent")]
     assert statuses[:3] == ["Знайдено", "Пошук недоступний", "Пошук недоступний"]
+
+
+# ---------------------------------------------------------------- Neo4j зупинено: сторінка фільтра без 400/500
+class DownGraph(FakeGraph):
+    def find_games_by_platform_and_designer(self, platform, designer, limit=100):
+        raise GraphUnavailableError("Neo4j недоступний (ServiceUnavailable)")
+
+    def find_games_by_studio_and_engine(self, studio, engine, limit=100, role="any"):
+        raise GraphUnavailableError("Neo4j недоступний (ServiceUnavailable)")
+
+    def find_games_by_genre(self, genre, platform="", developer="", publisher="", limit=100):
+        raise GraphUnavailableError("Neo4j недоступний (ServiceUnavailable)")
+
+
+def _make_web_client(system):
+    qry = system["qry"]
+    controller = GameAPIController(command_port=system["cmd"], update_port=system["cmd"], delete_port=system["cmd"],
+                                   list_port=qry, details_port=qry, search_port=qry, filter_port=qry)
+    return TestClient(create_app(controller))
+
+
+def test_filter_page_when_neo4j_is_down(system):
+    qry = system["qry"]
+    qry.filter_by_relations("Wii U", "Jacob Davis")
+    qry.filter_by_studio_and_engine("dReal", "Unity")
+    qry.filter_by_genre("Sports", platform_name="PS5")
+
+    qry.graph_db = DownGraph()
+    client = _make_web_client(system)
+
+    for params, marker in [
+        ({"designer": "Unknown", "platform": "PC"}, 'value="Unknown"'),
+        ({"studio": "UnknownStudio", "engine": "Unity"}, 'value="UnknownStudio"'),
+        ({"genre": "Action", "developer": "UnknownDev"}, 'value="UnknownDev"'),
+    ]:
+        page = client.get("/filter", params=params)
+        text = html.unescape(page.text)
+        assert page.status_code == 503
+        assert "Фільтр за зв'язками тимчасово недоступний: Neo4j не відповідає" in text
+        assert 'name="designer"' in text and marker in text
+        assert "Помилка." not in text
+
+    for url, params in [
+        ("/api/filter", {"designer": "Unknown", "platform": "PC"}),
+        ("/api/filter/studio", {"studio": "UnknownStudio", "engine": "Unity"}),
+        ("/api/filter/genre", {"genre": "Action"}),
+    ]:
+        resp = client.get(url, params=params)
+        assert resp.status_code == 503 and "Neo4j не відповідає" in resp.json()["detail"]
+
+    for url, params in [
+        ("/api/filter", {"designer": "Jacob Davis", "platform": "Wii U"}),
+        ("/api/filter/studio", {"studio": "dReal", "engine": "Unity"}),
+        ("/api/filter/genre", {"genre": "Sports", "platform": "PS5"}),
+    ]:
+        cached = client.get(url, params=params)
+        assert cached.status_code == 200 and cached.json()["source"] == "redis" and cached.json()["items"]
+
+    cached_html = client.get("/filter", params={"designer": "Jacob Davis", "platform": "Wii U"})
+    assert cached_html.status_code == 200 and "кеш Redis" in cached_html.text and "FALLEN ANGELS" in cached_html.text
+
+
+@pytest.mark.parametrize("err_factory", [
+    lambda: __import__("neo4j.exceptions", fromlist=["ServiceUnavailable"]).ServiceUnavailable("down"),
+    lambda: __import__("neo4j.exceptions", fromlist=["SessionExpired"]).SessionExpired("expired"),
+    lambda: __import__("neo4j.exceptions", fromlist=["TransientError"]).TransientError("restarting"),
+    lambda: ConnectionError("connection refused"),
+    lambda: ValueError("Cannot resolve address neo4j:7687"),
+])
+def test_neo4j_adapter_wraps_unavailable_errors(err_factory):
+    from src.adapters.driven.neo4j_adapter import Neo4jAdapter
+
+    class FailingSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute_read(self, fn):
+            raise err_factory()
+
+        def execute_write(self, fn):
+            raise err_factory()
+
+    class FailingDriver:
+        def session(self, database="neo4j"):
+            return FailingSession()
+
+    adapter = Neo4jAdapter(FailingDriver())
+    with pytest.raises(GraphUnavailableError):
+        adapter.find_games_by_platform_and_designer("PC", "Gabe")
+    with pytest.raises(GraphUnavailableError):
+        adapter.find_games_by_studio_and_engine("Valve", "Source")
+    with pytest.raises(GraphUnavailableError):
+        adapter.find_games_by_genre("Action")
+    with pytest.raises(GraphUnavailableError):
+        adapter.upsert_games([])
+    with pytest.raises(GraphUnavailableError):
+        adapter.delete_games([1])
+
+
+def test_neo4j_adapter_preserves_unrelated_value_errors():
+    from src.adapters.driven.neo4j_adapter import Neo4jAdapter
+
+    class BadValueSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute_read(self, fn):
+            raise ValueError("Other validation error")
+
+    class BadValueDriver:
+        def session(self, database="neo4j"):
+            return BadValueSession()
+
+    adapter = Neo4jAdapter(BadValueDriver())
+    with pytest.raises(ValueError, match="Невідома роль"):
+        adapter.find_games_by_studio_and_engine("Valve", "Source", role="bad")
+    with pytest.raises(ValueError, match="Other validation error"):
+        adapter.find_games_by_genre("Action")
+
+
+def test_real_neo4j_driver_dns_failure_gives_filter_503_page(system, monkeypatch):
+    import socket
+    from neo4j import GraphDatabase
+    from src.adapters.driven.neo4j_adapter import Neo4jAdapter
+
+    def fail_dns(*args, **kwargs):
+        raise socket.gaierror(-2, "Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail_dns)
+    driver = GraphDatabase.driver("bolt://neo4j:7687", auth=("neo4j", "password"),
+                                  connection_timeout=0.2, max_transaction_retry_time=0.2)
+    try:
+        system["qry"].graph_db = Neo4jAdapter(driver)
+        client = _make_web_client(system)
+        page = client.get("/filter", params={"designer": "Jacob Davis", "platform": "Wii U"})
+        text = html.unescape(page.text)
+        assert page.status_code == 503
+        assert "Фільтр за зв'язками тимчасово недоступний: Neo4j не відповідає" in text
+        assert "Cannot resolve address" not in text
+        assert client.get("/api/filter", params={"designer": "Jacob Davis", "platform": "Wii U"}).status_code == 503
+    finally:
+        driver.close()

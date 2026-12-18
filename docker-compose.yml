@@ -21,6 +21,7 @@ x-app: &app
     KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     LOG_DIR: /logs                       # кожен сервіс пише у свій файл: /logs/web.log, /logs/sync-worker.log, ...
     DUMP_DIR: /dumps                     # вивантаження переповненої черги на жорсткий диск (./dumps на хості)
+    TZ: ${TZ:-Europe/Kyiv}               # часовий пояс для часу в UI, логах і дампах
   volumes:
     - ./logs:/logs
     - ./dumps:/dumps

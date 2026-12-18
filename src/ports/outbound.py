@@ -25,6 +25,10 @@ class SearchUnavailableError(Exception):
     """Пошуковий рушій тимчасово недоступний (веб-інтерфейс показує повідомлення з кодом 503)."""
 
 
+class GraphUnavailableError(Exception):
+    """Графова БД тимчасово недоступна (веб-інтерфейс показує повідомлення з кодом 503)."""
+
+
 # --- Вихідні Порти (Outbound Ports / Інтерфейси БД) ---
 class GameDocumentRepositoryPort(ABC):
     """MongoDB: CRUD основної інформації про гру"""

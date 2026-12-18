@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import List
 
 from src.domain.services import QueryNormalizer
-from src.ports.outbound import SearchUnavailableError
+from src.ports.outbound import GraphUnavailableError, SearchUnavailableError
 from src.ports.inbound import (
     SearchGamesQueryPort, GetGameDetailsQueryPort, FilterGamesByRelationsQueryPort, ListGamesQueryPort,
 )
@@ -113,20 +113,32 @@ class GameQueryService(SearchGamesQueryPort, GetGameDetailsQueryPort, FilterGame
             return []                     # без підказок, але поле пошуку працює
 
     # ---------------------------------------------------------------- фільтр за зв'язками (Redis -> Neo4j -> MongoDB)
+    def _fetch_graph_ids(self, label: str, fetch) -> List[int]:
+        try:
+            return fetch()
+        except GraphUnavailableError:
+            # результату в кеші немає, а Neo4j не відповідає: показуємо це користувачу (код 503)
+            log.error("Фільтр '%s' не виконано: Neo4j недоступний, у кеші результату немає", label)
+            raise
+
     def filter_by_relations(self, platform_name: str, designer_name: str) -> SearchResultDTO:
         started = time.perf_counter()
+        query_label = f"{designer_name} @ {platform_name}"
         game_ids = self.cache.get_filter_cache(platform_name, designer_name)
         source = "redis"
         if game_ids is None:
             source = "neo4j"
             self.cache.increment("stats:cache:misses")
-            game_ids = self.graph_db.find_games_by_platform_and_designer(platform_name, designer_name)
+            game_ids = self._fetch_graph_ids(
+                query_label,
+                lambda: self.graph_db.find_games_by_platform_and_designer(platform_name, designer_name),
+            )
             if game_ids:
                 self.cache.set_filter_cache(platform_name, designer_name, game_ids, ttl=FILTER_TTL)
         else:
             self.cache.increment("stats:cache:hits")
         items = self._cards_in_order(game_ids)
-        return SearchResultDTO(query=f"{designer_name} @ {platform_name}", items=items, source=source,
+        return SearchResultDTO(query=query_label, items=items, source=source,
                                elapsed_ms=round((time.perf_counter() - started) * 1000, 1))
 
     def filter_by_studio_and_engine(self, studio_name: str, engine_name: str,
@@ -137,6 +149,8 @@ class GameQueryService(SearchGamesQueryPort, GetGameDetailsQueryPort, FilterGame
         if role not in ("any", "developer", "publisher"):
             raise ValueError("Роль студії має бути any, developer або publisher")
         studio_clean, engine_clean = studio_name.strip(), engine_name.strip()
+        role_label = {"any": "", "developer": " [розробник]", "publisher": " [видавець]"}[role]
+        query_label = f"{studio_name}{role_label} @ {engine_name}"
         # без переведення в нижній регістр: імена у Neo4j порівнюються з урахуванням регістру
         key = (f"filter:studio:{studio_clean}:{engine_clean}" if role == "any"
                else f"filter:studio:{role}:{studio_clean}:{engine_clean}")
@@ -145,14 +159,16 @@ class GameQueryService(SearchGamesQueryPort, GetGameDetailsQueryPort, FilterGame
         if game_ids is None:
             source = "neo4j"
             self.cache.increment("stats:cache:misses")
-            game_ids = self.graph_db.find_games_by_studio_and_engine(studio_clean, engine_clean, role=role)
+            game_ids = self._fetch_graph_ids(
+                query_label,
+                lambda: self.graph_db.find_games_by_studio_and_engine(studio_clean, engine_clean, role=role),
+            )
             if game_ids:
                 self.cache.set_json(key, game_ids, ttl=FILTER_TTL)
         else:
             self.cache.increment("stats:cache:hits")
         items = self._cards_in_order(game_ids)
-        role_label = {"any": "", "developer": " [розробник]", "publisher": " [видавець]"}[role]
-        return SearchResultDTO(query=f"{studio_name}{role_label} @ {engine_name}", items=items, source=source,
+        return SearchResultDTO(query=query_label, items=items, source=source,
                                elapsed_ms=round((time.perf_counter() - started) * 1000, 1))
 
     def filter_by_genre(self, genre_name: str, platform_name: str = "",
@@ -165,19 +181,6 @@ class GameQueryService(SearchGamesQueryPort, GetGameDetailsQueryPort, FilterGame
         publisher = (publisher_name or "").strip()
         if not genre:
             raise ValueError("Оберіть жанр для фільтрації в Neo4j")
-        key = f"filter:genre:{genre}:{platform}:{developer}:{publisher}"
-        game_ids = self.cache.get_json(key)
-        source = "redis"
-        if game_ids is None:
-            source = "neo4j"
-            self.cache.increment("stats:cache:misses")
-            game_ids = self.graph_db.find_games_by_genre(genre, platform=platform,
-                                                         developer=developer, publisher=publisher)
-            if game_ids:
-                self.cache.set_json(key, game_ids, ttl=FILTER_TTL)
-        else:
-            self.cache.increment("stats:cache:hits")
-        items = self._cards_in_order(game_ids)
         parts = [f"жанр: {genre}"]
         if platform:
             parts.append(f"платформа: {platform}")
@@ -185,7 +188,24 @@ class GameQueryService(SearchGamesQueryPort, GetGameDetailsQueryPort, FilterGame
             parts.append(f"розробник: {developer}")
         if publisher:
             parts.append(f"видавець: {publisher}")
-        return SearchResultDTO(query=", ".join(parts), items=items, source=source,
+        query_label = ", ".join(parts)
+        key = f"filter:genre:{genre}:{platform}:{developer}:{publisher}"
+        game_ids = self.cache.get_json(key)
+        source = "redis"
+        if game_ids is None:
+            source = "neo4j"
+            self.cache.increment("stats:cache:misses")
+            game_ids = self._fetch_graph_ids(
+                query_label,
+                lambda: self.graph_db.find_games_by_genre(genre, platform=platform,
+                                                          developer=developer, publisher=publisher),
+            )
+            if game_ids:
+                self.cache.set_json(key, game_ids, ttl=FILTER_TTL)
+        else:
+            self.cache.increment("stats:cache:hits")
+        items = self._cards_in_order(game_ids)
+        return SearchResultDTO(query=query_label, items=items, source=source,
                                elapsed_ms=round((time.perf_counter() - started) * 1000, 1))
 
     def _cards_in_order(self, game_ids: List[int]):
